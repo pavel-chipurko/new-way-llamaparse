@@ -51,7 +51,6 @@ class FileEvent(StartEvent):
 
     file_id: str
     file_hash: str | None = None
-    skip_split: bool = False
 
 
 class Status(Event):
@@ -106,7 +105,7 @@ class ProcessingState(BaseModel):
     file_id: str | None = None
     filename: str | None = None
     file_hash: str | None = None
-    skip_split: bool = False
+    is_single_document: bool = False
     segments: list[Segment] = []
     total_segments: int = 0
     results: list[dict[str, Any]] = []
@@ -153,13 +152,13 @@ class ProcessFileWorkflow(Workflow):
             Status(level="info", message=f"Анализ документа: {filename}")
         )
 
-        # Check if we should skip splitting
-        if event.skip_split or not split_config.categories:
+        # If no categories configured, process as single document
+        if not split_config.categories:
             async with ctx.store.edit_state() as state:
                 state.file_id = file_id
                 state.filename = filename
                 state.file_hash = file_hash
-                state.skip_split = True
+                state.is_single_document = True
                 state.segments = [Segment(category="document", pages=[1], confidence="high")]
                 state.total_segments = 1
             return SplitCompletedEvent()
@@ -284,10 +283,10 @@ class ProcessFileWorkflow(Workflow):
 
         state = await ctx.store.get_state()
 
-        # Configure extraction with page range
+        # Configure extraction with page range (skip for single documents)
         config = ExtractConfigParam(
             **extract_config.settings.model_dump(),
-            page_range=event.page_range if not state.skip_split else None,
+            page_range=event.page_range if not state.is_single_document else None,
         )
 
         # Run extraction

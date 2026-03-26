@@ -28,10 +28,10 @@ def get_extraction_schema() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_process_file_workflow_with_split(
+async def test_process_file_workflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test processing a document with splitting enabled."""
+    """Test processing a document with automatic splitting."""
     monkeypatch.setenv("LLAMA_CLOUD_API_KEY", "fake-api-key")
 
     if fake is None:
@@ -51,42 +51,19 @@ async def test_process_file_workflow_with_split(
 
     result = await handler
 
-    # Should return list of merged documents
-    assert result is not None
-    assert isinstance(result, list)
-
-    # Should have received status updates
-    status_events = [e for e in events_received if isinstance(e, Status)]
-    assert len(status_events) > 0
-
-
-@pytest.mark.asyncio
-async def test_process_file_workflow_skip_split(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test processing a document without splitting (single document mode)."""
-    monkeypatch.setenv("LLAMA_CLOUD_API_KEY", "fake-api-key")
-
-    if fake is None:
-        warnings.warn(
-            "Skipping test - set FAKE_LLAMA_CLOUD=true to enable"
-        )
-        return
-
-    file_id = fake.files.preload(path="tests/files/test.pdf")
-
-    result = await process_file_workflow.run(
-        start_event=FileEvent(file_id=file_id, skip_split=True)
-    )
-
+    # Should return list of documents
     assert result is not None
     assert isinstance(result, list)
     assert len(result) >= 1
 
-    # Single document should have extracted_data
-    doc = result[0]
-    assert "extracted_data" in doc
-    assert "pages" in doc
+    # Each document should have extracted_data and pages
+    for doc in result:
+        assert "extracted_data" in doc
+        assert "pages" in doc
+
+    # Should have received status updates
+    status_events = [e for e in events_received if isinstance(e, Status)]
+    assert len(status_events) > 0
 
 
 @pytest.mark.asyncio
