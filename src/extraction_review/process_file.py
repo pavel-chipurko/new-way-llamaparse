@@ -100,6 +100,14 @@ class SegmentExtractedEvent(Event):
     extracted_data: dict[str, Any] | None
 
 
+class DocumentReadyEvent(Event):
+    """Streamed to client as soon as a document is extracted (real-time results)."""
+
+    category: str
+    pages: list[int]
+    extracted_data: dict[str, Any] | None
+
+
 class Segment(BaseModel):
     """A document segment identified during splitting."""
 
@@ -360,7 +368,16 @@ class ProcessFileWorkflow(Workflow):
         event: SegmentExtractedEvent,
         ctx: Context[ProcessingState],
     ) -> StopEvent | None:
-        """Collect extraction results and merge similar documents."""
+        """Collect extraction results and stream to client in real-time."""
+        # Stream result to client immediately (real-time feedback)
+        ctx.write_event_to_stream(
+            DocumentReadyEvent(
+                category=event.category,
+                pages=event.pages,
+                extracted_data=event.extracted_data,
+            )
+        )
+
         # Store result with O(1) dict access
         async with ctx.store.edit_state() as state:
             state.results[event.index] = {
