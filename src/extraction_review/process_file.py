@@ -1,126 +1,264 @@
-import asyncio
-import json
+"""
+Workflow for splitting documents and extracting structured data with parallel processing.
+
+Key optimizations:
+- Parallel extraction: All segments are processed concurrently
+- Smart merging: Documents with the same title are combined
+- Streaming status: Real-time progress updates
+"""
+
 import logging
 from typing import Annotated, Any, Literal
 
 from llama_cloud import AsyncLlamaCloud
-from llama_cloud.types.beta.extracted_data import ExtractedData, InvalidExtractionData
+from llama_cloud.types.extraction.extract_config_param import ExtractConfigParam
 from llama_cloud.types.file_query_params import Filter
 from pydantic import BaseModel
 from workflows import Context, Workflow, step
 from workflows.events import Event, StartEvent, StopEvent
 from workflows.resource import Resource, ResourceConfig
 
-from .clients import agent_name, get_llama_cloud_client, project_id
-from .config import EXTRACTED_DATA_COLLECTION, ExtractConfig, get_extraction_schema
+from .clients import get_llama_cloud_client, project_id
+from .config import (
+    ExtractConfig,
+    SplitConfig,
+)
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"}
+
+
+def validate_file_format(filename: str) -> str | None:
+    """Return error message if file format is not supported, None otherwise."""
+    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in SUPPORTED_EXTENSIONS:
+        return f"Формат {ext or 'без расширения'} не поддерживается. Используйте: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+    return None
+
+
+class FileFormatError(Exception):
+    """Raised when file format is not supported."""
+
+    def __init__(self, filename: str, extension: str):
+        self.filename = filename
+        self.extension = extension
+        super().__init__(f"Unsupported file format: {extension}")
+
 
 class FileEvent(StartEvent):
+    """Start processing a document file."""
+
     file_id: str
     file_hash: str | None = None
+    skip_split: bool = False
 
 
 class Status(Event):
+    """Progress status update for the client."""
+
     level: Literal["info", "warning", "error"]
     message: str
 
 
-class ExtractJobStartedEvent(Event):
+class SegmentProcessedEvent(Event):
+    """Notification that a segment was found during splitting."""
+
+    category: str
+    pages: list[int]
+
+
+class SplitCompletedEvent(Event):
+    """Split job completed, ready to extract from segments."""
+
     pass
 
 
-class ExtractedEvent(Event):
-    data: ExtractedData
+class SegmentReadyEvent(Event):
+    """A segment is ready for extraction (used for parallel fan-out)."""
+
+    index: int
+    category: str
+    pages: list[int]
+    page_range: str
 
 
-class ExtractedInvalidEvent(Event):
-    """Event for extraction results that failed validation."""
+class SegmentExtractedEvent(Event):
+    """A segment has been extracted (used for parallel fan-in)."""
 
-    data: ExtractedData[dict[str, Any]]
+    index: int
+    category: str
+    pages: list[int]
+    extracted_data: dict[str, Any] | None
 
 
-class ExtractionState(BaseModel):
+class Segment(BaseModel):
+    """A document segment identified during splitting."""
+
+    category: str
+    pages: list[int]
+    confidence: str
+
+
+class ProcessingState(BaseModel):
+    """Workflow state for document processing."""
+
     file_id: str | None = None
     filename: str | None = None
     file_hash: str | None = None
-    extract_job_id: str | None = None
+    skip_split: bool = False
+    segments: list[Segment] = []
+    total_segments: int = 0
+    results: list[dict[str, Any]] = []
 
 
 class ProcessFileWorkflow(Workflow):
-    """Extract structured data from a document and save it for review."""
+    """Split documents and extract structured data with parallel processing.
+
+    Handles multi-page PDFs by splitting into logical segments (contracts, invoices, etc.),
+    then extracts data from each segment in parallel for maximum speed.
+    Similar documents are automatically merged based on title.
+    """
 
     @step()
-    async def start_extraction(
+    async def start_split(
         self,
         event: FileEvent,
-        ctx: Context[ExtractionState],
+        ctx: Context[ProcessingState],
         llama_cloud_client: Annotated[
             AsyncLlamaCloud, Resource(get_llama_cloud_client)
         ],
-        extract_config: Annotated[
-            ExtractConfig,
+        split_config: Annotated[
+            SplitConfig,
             ResourceConfig(
                 config_file="configs/config.json",
-                path_selector="extract",
-                label="Extraction Settings",
-                description="Configuration for document extraction quality and features",
+                path_selector="split",
+                label="Split Settings",
+                description="Categories for document splitting",
             ),
         ],
-    ) -> ExtractJobStartedEvent:
-        """Start extraction job for the document."""
+    ) -> SplitCompletedEvent:
+        """Analyze document structure and split into logical segments."""
         file_id = event.file_id
-        logger.info(f"Running file {file_id}")
 
         # Get file metadata
-        try:
-            files = await llama_cloud_client.files.query(
-                filter=Filter(file_ids=[file_id])
-            )
-            file_metadata = files.items[0]
-            filename = file_metadata.name
-        except Exception as e:
-            logger.error(f"Error fetching file metadata {file_id}: {e}", exc_info=True)
-            ctx.write_event_to_stream(
-                Status(
-                    level="error",
-                    message=f"Error fetching file metadata {file_id}: {e}",
-                )
-            )
-            raise e
+        files = await llama_cloud_client.files.query(
+            filter=Filter(file_ids=[file_id])
+        )
+        file_metadata = files.items[0]
+        filename = file_metadata.name
+        file_hash = event.file_hash or file_metadata.external_file_id
 
-        # Start extraction job
-        logger.info(f"Extracting data from file {filename}")
         ctx.write_event_to_stream(
-            Status(level="info", message=f"Extracting data from file {filename}")
+            Status(level="info", message=f"Анализ документа: {filename}")
         )
 
-        extract_job = await llama_cloud_client.extraction.run(
-            config=extract_config.settings.model_dump(),
-            data_schema=extract_config.json_schema,
-            file_id=file_id,
+        # Check if we should skip splitting
+        if event.skip_split or not split_config.categories:
+            async with ctx.store.edit_state() as state:
+                state.file_id = file_id
+                state.filename = filename
+                state.file_hash = file_hash
+                state.skip_split = True
+                state.segments = [Segment(category="document", pages=[1], confidence="high")]
+                state.total_segments = 1
+            return SplitCompletedEvent()
+
+        # Start split job
+        categories = [
+            {"name": cat.name, "description": cat.description}
+            for cat in split_config.categories
+        ]
+
+        split_job = await llama_cloud_client.beta.split.create(
+            categories=categories,
+            document_input={"type": "file_id", "value": file_id},
+            splitting_strategy={
+                "allow_uncategorized": "include"
+                if split_config.settings.splitting_strategy.allow_uncategorized
+                else "omit"
+            },
             project_id=project_id,
         )
 
-        # Use file_hash from the event (computed by UI from file content)
-        # or fall back to external_file_id from file metadata for deduplication
-        file_hash = event.file_hash or file_metadata.external_file_id
+        # Wait for split completion
+        completed_job = await llama_cloud_client.beta.split.wait_for_completion(
+            split_job.id,
+            polling_interval=1.0,
+        )
 
-        # Save state (mutation at end of step)
+        # Process segments
+        segments: list[Segment] = []
+        if completed_job.result and completed_job.result.segments:
+            for seg in completed_job.result.segments:
+                if seg.category == "uncategorized":
+                    continue
+                segments.append(
+                    Segment(
+                        category=seg.category,
+                        pages=seg.pages,
+                        confidence=seg.confidence_category or "medium",
+                    )
+                )
+                ctx.write_event_to_stream(
+                    SegmentProcessedEvent(category=seg.category, pages=seg.pages)
+                )
+
+        if not segments:
+            segments = [Segment(category="document", pages=[1], confidence="high")]
+
+        ctx.write_event_to_stream(
+            Status(level="info", message=f"Найдено {len(segments)} документов")
+        )
+
         async with ctx.store.edit_state() as state:
             state.file_id = file_id
             state.filename = filename
             state.file_hash = file_hash
-            state.extract_job_id = extract_job.id
+            state.segments = segments
+            state.total_segments = len(segments)
 
-        return ExtractJobStartedEvent()
+        return SplitCompletedEvent()
 
     @step()
-    async def complete_extraction(
+    async def dispatch_extractions(
         self,
-        event: ExtractJobStartedEvent,
-        ctx: Context[ExtractionState],
+        event: SplitCompletedEvent,
+        ctx: Context[ProcessingState],
+    ) -> SegmentReadyEvent:
+        """Dispatch all segments for parallel extraction."""
+        state = await ctx.store.get_state()
+
+        ctx.write_event_to_stream(
+            Status(level="info", message=f"Извлечение данных из {len(state.segments)} сегментов...")
+        )
+
+        # Fan-out: send events for parallel processing
+        for idx, segment in enumerate(state.segments):
+            page_range = ",".join(str(p) for p in segment.pages)
+            ctx.send_event(
+                SegmentReadyEvent(
+                    index=idx,
+                    category=segment.category,
+                    pages=segment.pages,
+                    page_range=page_range,
+                )
+            )
+
+        # Return dummy event (all real events sent via send_event)
+        first_segment = state.segments[0]
+        return SegmentReadyEvent(
+            index=-1,
+            category=first_segment.category,
+            pages=first_segment.pages,
+            page_range=",".join(str(p) for p in first_segment.pages),
+        )
+
+    @step(num_workers=8)
+    async def extract_segment(
+        self,
+        event: SegmentReadyEvent,
+        ctx: Context[ProcessingState],
         llama_cloud_client: Annotated[
             AsyncLlamaCloud, Resource(get_llama_cloud_client)
         ],
@@ -130,116 +268,109 @@ class ProcessFileWorkflow(Workflow):
                 config_file="configs/config.json",
                 path_selector="extract",
                 label="Extraction Settings",
-                description="Configuration for document extraction quality and features",
+                description="Schema and settings for data extraction",
             ),
         ],
-    ) -> StopEvent:
-        """Wait for extraction to complete, validate results, and save for review."""
+    ) -> SegmentExtractedEvent:
+        """Extract data from a single segment (runs in parallel)."""
+        # Skip dummy dispatch event
+        if event.index == -1:
+            return SegmentExtractedEvent(
+                index=-1,
+                category=event.category,
+                pages=event.pages,
+                extracted_data=None,
+            )
+
         state = await ctx.store.get_state()
-        if state.extract_job_id is None:
-            raise ValueError("Job ID cannot be null when waiting for its completion")
 
-        # Wait for extraction job to complete
-        await llama_cloud_client.extraction.jobs.wait_for_completion(
-            state.extract_job_id
+        # Configure extraction with page range
+        config = ExtractConfigParam(
+            **extract_config.settings.model_dump(),
+            page_range=event.page_range if not state.skip_split else None,
         )
 
-        # Get extraction result
-        extracted_result = await llama_cloud_client.extraction.jobs.get_result(
-            state.extract_job_id
-        )
-        extract_run = await llama_cloud_client.extraction.runs.get(
-            run_id=extracted_result.run_id
+        # Run extraction
+        extract_job = await llama_cloud_client.extraction.run(
+            config=config,
+            data_schema=extract_config.json_schema,
+            file_id=state.file_id,
+            project_id=project_id,
         )
 
-        # Validate and parse extraction result
-        extracted_event: ExtractedEvent | ExtractedInvalidEvent
-        try:
-            logger.info(
-                f"Extracted data: {json.dumps(extracted_result.model_dump(), indent=2)}"
-            )
-            # Create dynamic Pydantic model from JSON schema
-            schema_class = get_extraction_schema(extract_config.json_schema)
-            # Use from_extraction_result for proper metadata extraction
-            data = ExtractedData.from_extraction_result(
-                result=extract_run,
-                schema=schema_class,
-                file_name=state.filename,
-                file_id=state.file_id,
-                file_hash=state.file_hash,
-            )
-            extracted_event = ExtractedEvent(data=data)
-        except InvalidExtractionData as e:
-            logger.error(f"Error validating extracted data: {e}", exc_info=True)
-            extracted_event = ExtractedInvalidEvent(data=e.invalid_item)
-        except Exception as e:
-            logger.error(
-                f"Error extracting data from file {state.filename}: {e}",
-                exc_info=True,
-            )
+        await llama_cloud_client.extraction.jobs.wait_for_completion(extract_job.id)
+        result = await llama_cloud_client.extraction.jobs.get_result(extract_job.id)
+
+        return SegmentExtractedEvent(
+            index=event.index,
+            category=event.category,
+            pages=event.pages,
+            extracted_data=result.data,
+        )
+
+    @step()
+    async def collect_results(
+        self,
+        event: SegmentExtractedEvent,
+        ctx: Context[ProcessingState],
+    ) -> StopEvent | None:
+        """Collect extraction results and merge similar documents."""
+        # Skip dummy events
+        if event.index == -1:
+            return None
+
+        state = await ctx.store.get_state()
+
+        # Store result
+        async with ctx.store.edit_state() as s:
+            s.results.append({
+                "index": event.index,
+                "category": event.category,
+                "pages": event.pages,
+                "extracted_data": event.extracted_data,
+            })
+
+        # Check if all results collected
+        state = await ctx.store.get_state()
+        if len(state.results) < state.total_segments:
             ctx.write_event_to_stream(
-                Status(
-                    level="error",
-                    message=f"Error extracting data from file {state.filename}: {e}",
-                )
+                Status(level="info", message=f"Обработано: {len(state.results)}/{state.total_segments}")
             )
-            raise e
+            return None
 
-        # Stream the extracted event to client
-        ctx.write_event_to_stream(extracted_event)
+        # All done - merge and return
+        results = sorted(state.results, key=lambda x: x["index"])
+        merged = self._merge_by_title(results)
 
-        # Save extracted data for review
-        extracted_data = extracted_event.data
-        data_dict = extracted_data.model_dump()
-        # Remove past data when reprocessing the same file
-        if extracted_data.file_hash is not None:
-            delete_result = await llama_cloud_client.beta.agent_data.delete_by_query(
-                deployment_name=agent_name or "_public",
-                collection=EXTRACTED_DATA_COLLECTION,
-                filter={
-                    "file_hash": {
-                        "eq": extracted_data.file_hash,
-                    },
-                },
-            )
-            if delete_result.deleted_count > 0:
-                logger.info(
-                    f"Removed {delete_result.deleted_count} existing record(s) "
-                    f"for file {extracted_data.file_name}"
-                )
-        # finally, save the new data
-        item = await llama_cloud_client.beta.agent_data.agent_data(
-            data=data_dict,
-            deployment_name=agent_name or "_public",
-            collection=EXTRACTED_DATA_COLLECTION,
-        )
-        logger.info(
-            f"Recorded extracted data for file {extracted_data.file_name or ''}"
-        )
         ctx.write_event_to_stream(
-            Status(
-                level="info",
-                message=f"Recorded extracted data for file {extracted_data.file_name or ''}",
-            )
+            Status(level="info", message=f"Готово! Объединено в {len(merged)} документов")
         )
-        return StopEvent(result=item.id)
+
+        return StopEvent(result=merged)
+
+    def _merge_by_title(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Merge consecutive segments with the same document title."""
+        if not results:
+            return []
+
+        merged = []
+        current = results[0].copy()
+
+        for next_doc in results[1:]:
+            curr_data = current.get("extracted_data") or {}
+            next_data = next_doc.get("extracted_data") or {}
+
+            curr_title = curr_data.get("document_title") or current.get("category")
+            next_title = next_data.get("document_title") or next_doc.get("category")
+
+            if curr_title and curr_title == next_title:
+                current["pages"] = sorted(set(current["pages"] + next_doc["pages"]))
+            else:
+                merged.append(current)
+                current = next_doc.copy()
+
+        merged.append(current)
+        return merged
 
 
 workflow = ProcessFileWorkflow(timeout=None)
-
-if __name__ == "__main__":
-    from pathlib import Path
-
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    logging.basicConfig(level=logging.INFO)
-
-    async def main():
-        file = await get_llama_cloud_client().files.create(
-            file=Path("test.pdf").open("rb"),
-            purpose="extract",
-        )
-        await workflow.run(start_event=FileEvent(file_id=file.id))
-
-    asyncio.run(main())

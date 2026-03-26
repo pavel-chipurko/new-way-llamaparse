@@ -3,25 +3,58 @@
     "json_schema": {
       "type": "object",
       "properties": {
+        "document_title": {
+          "type": ["string", "null"],
+          "description": "Название документа или его краткое описание"
+        },
         "document_type": {
-          "type": "string",
-          "description": "An overarching category for the type of document (e.g. invoice, purchase order, etc.)"
+          "type": ["string", "null"],
+          "description": "Тип документа (договор, акт, счёт, доверенность, протокол и т.д.)"
+        },
+        "document_date": {
+          "type": ["string", "null"],
+          "description": "Дата документа в формате YYYY-MM-DD"
+        },
+        "document_number": {
+          "type": ["string", "null"],
+          "description": "Номер документа, если указан"
+        },
+        "parties": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Название организации или ФИО физического лица"
+              },
+              "role": {
+                "type": ["string", "null"],
+                "description": "Роль стороны (заказчик, исполнитель, покупатель, продавец и т.д.)"
+              },
+              "inn": {
+                "type": ["string", "null"],
+                "description": "ИНН организации или физического лица"
+              }
+            },
+            "required": ["name"]
+          },
+          "description": "Стороны документа (организации или физические лица)"
         },
         "summary": {
-          "type": "string",
-          "description": "A 2-3 sentence summary describing the content of the document"
+          "type": ["string", "null"],
+          "description": "Краткое содержание документа (2-3 предложения)"
         },
-        "key_points": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "A list of key points or insights from the document"
+        "total_amount": {
+          "type": ["string", "null"],
+          "description": "Общая сумма по документу с валютой, если применимо"
         }
       },
-      "required": ["document_type", "summary", "key_points"]
+      "required": ["document_title", "document_type", "document_date", "document_number", "parties", "summary", "total_amount"]
     },
     "settings": {
       "extraction_mode": "PREMIUM",
-      "system_prompt": null,
+      "system_prompt": "Извлеки данные из юридического документа на русском языке. Будь точен в датах, суммах и именах сторон.",
       "citation_bbox": true,
       "use_reasoning": false,
       "cite_sources": true,
@@ -29,17 +62,56 @@
     }
   },
   "split": {
-    "categories": [],
-    "settings": {}
+    "categories": [
+      {
+        "name": "договор",
+        "description": "Договор, контракт, соглашение между сторонами с условиями, обязательствами и подписями"
+      },
+      {
+        "name": "акт",
+        "description": "Акт выполненных работ, акт приёма-передачи, акт сверки"
+      },
+      {
+        "name": "счёт",
+        "description": "Счёт на оплату, счёт-фактура с реквизитами и суммой к оплате"
+      },
+      {
+        "name": "доверенность",
+        "description": "Доверенность на представление интересов, получение документов или ТМЦ"
+      },
+      {
+        "name": "протокол",
+        "description": "Протокол собрания, заседания, совещания"
+      },
+      {
+        "name": "заявление",
+        "description": "Заявление, обращение, запрос от физического или юридического лица"
+      },
+      {
+        "name": "приложение",
+        "description": "Приложение к договору, спецификация, техническое задание"
+      }
+    ],
+    "settings": {
+      "splitting_strategy": {
+        "allow_uncategorized": true
+      }
+    }
   },
   "classify": {
     "rules": [],
-    "settings": {}
+    "settings": {
+      "mode": "FAST",
+      "parsing_config": {
+        "lang": "ru"
+      }
+    }
   },
   "parse": {
     "settings": {
       "tier": "agentic",
-      "version": "latest"
+      "version": "latest",
+      "lang": "ru"
     }
   }
 }
