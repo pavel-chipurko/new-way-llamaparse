@@ -2,8 +2,9 @@
 Workflow for splitting documents and extracting structured data with parallel processing.
 
 Key optimizations:
-- Parallel extraction: All segments are processed concurrently
+- Parallel extraction: Up to 8 segments processed concurrently
 - Smart merging: Documents with the same title are combined
+- Large document handling: Batched processing to avoid API limits
 - Streaming status: Real-time progress updates
 """
 
@@ -27,6 +28,10 @@ from .config import (
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"}
+
+# Limits for large document handling
+MAX_PARALLEL_EXTRACTIONS = 8
+MAX_SEGMENTS_WARNING = 20
 
 
 def validate_file_format(filename: str) -> str | None:
@@ -164,6 +169,10 @@ class ProcessFileWorkflow(Workflow):
             return SplitCompletedEvent()
 
         # Start split job
+        ctx.write_event_to_stream(
+            Status(level="info", message="Разделение на логические блоки...")
+        )
+
         categories = [
             {"name": cat.name, "description": cat.description}
             for cat in split_config.categories
@@ -180,14 +189,16 @@ class ProcessFileWorkflow(Workflow):
             project_id=project_id,
         )
 
-        # Wait for split completion
+        # Wait for split completion with progress updates
         completed_job = await llama_cloud_client.beta.split.wait_for_completion(
             split_job.id,
-            polling_interval=1.0,
+            polling_interval=2.0,
         )
 
         # Process segments
         segments: list[Segment] = []
+        total_pages = 0
+
         if completed_job.result and completed_job.result.segments:
             for seg in completed_job.result.segments:
                 if seg.category == "uncategorized":
@@ -199,6 +210,7 @@ class ProcessFileWorkflow(Workflow):
                         confidence=seg.confidence_category or "medium",
                     )
                 )
+                total_pages += len(seg.pages)
                 ctx.write_event_to_stream(
                     SegmentProcessedEvent(category=seg.category, pages=seg.pages)
                 )
@@ -206,8 +218,17 @@ class ProcessFileWorkflow(Workflow):
         if not segments:
             segments = [Segment(category="document", pages=[1], confidence="high")]
 
+        # Warn about large documents
+        if len(segments) > MAX_SEGMENTS_WARNING:
+            ctx.write_event_to_stream(
+                Status(
+                    level="warning",
+                    message=f"Большой документ: {len(segments)} частей, ~{total_pages} страниц. Обработка займёт время.",
+                )
+            )
+
         ctx.write_event_to_stream(
-            Status(level="info", message=f"Найдено {len(segments)} документов")
+            Status(level="info", message=f"Найдено {len(segments)} документов ({total_pages} стр.)")
         )
 
         async with ctx.store.edit_state() as state:
@@ -228,9 +249,18 @@ class ProcessFileWorkflow(Workflow):
         """Dispatch all segments for parallel extraction."""
         state = await ctx.store.get_state()
 
-        ctx.write_event_to_stream(
-            Status(level="info", message=f"Извлечение данных из {len(state.segments)} сегментов...")
-        )
+        batches = (len(state.segments) + MAX_PARALLEL_EXTRACTIONS - 1) // MAX_PARALLEL_EXTRACTIONS
+        if batches > 1:
+            ctx.write_event_to_stream(
+                Status(
+                    level="info",
+                    message=f"Извлечение данных: {len(state.segments)} сегментов в {batches} потоках",
+                )
+            )
+        else:
+            ctx.write_event_to_stream(
+                Status(level="info", message=f"Извлечение данных из {len(state.segments)} сегментов...")
+            )
 
         # Fan-out: send events for parallel processing
         for idx, segment in enumerate(state.segments):
@@ -253,7 +283,7 @@ class ProcessFileWorkflow(Workflow):
             page_range=",".join(str(p) for p in first_segment.pages),
         )
 
-    @step(num_workers=8)
+    @step(num_workers=MAX_PARALLEL_EXTRACTIONS)
     async def extract_segment(
         self,
         event: SegmentReadyEvent,
@@ -318,8 +348,6 @@ class ProcessFileWorkflow(Workflow):
         if event.index == -1:
             return None
 
-        state = await ctx.store.get_state()
-
         # Store result
         async with ctx.store.edit_state() as s:
             s.results.append({
@@ -331,10 +359,15 @@ class ProcessFileWorkflow(Workflow):
 
         # Check if all results collected
         state = await ctx.store.get_state()
-        if len(state.results) < state.total_segments:
-            ctx.write_event_to_stream(
-                Status(level="info", message=f"Обработано: {len(state.results)}/{state.total_segments}")
-            )
+        progress = len(state.results)
+        total = state.total_segments
+
+        if progress < total:
+            # Show progress every few segments or for small documents
+            if total <= 5 or progress % 3 == 0:
+                ctx.write_event_to_stream(
+                    Status(level="info", message=f"Обработано: {progress}/{total}")
+                )
             return None
 
         # All done - merge and return
@@ -342,7 +375,7 @@ class ProcessFileWorkflow(Workflow):
         merged = self._merge_by_title(results)
 
         ctx.write_event_to_stream(
-            Status(level="info", message=f"Готово! Объединено в {len(merged)} документов")
+            Status(level="info", message=f"Готово! {len(merged)} документов")
         )
 
         return StopEvent(result=merged)
