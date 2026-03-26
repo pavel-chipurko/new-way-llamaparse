@@ -33,6 +33,9 @@ SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp
 MAX_PARALLEL_EXTRACTIONS = 8
 MAX_SEGMENTS_WARNING = 20
 
+# Token optimization: skip split for small documents
+SMALL_DOCUMENT_PAGES = 5
+
 
 def validate_file_format(filename: str) -> str | None:
     """Return error message if file format is not supported, None otherwise."""
@@ -157,8 +160,12 @@ class ProcessFileWorkflow(Workflow):
             Status(level="info", message=f"Анализ документа: {filename}")
         )
 
-        # If no categories configured, process as single document
-        if not split_config.categories:
+        # Check file size to decide if splitting is worth it
+        file_size_bytes = getattr(file_metadata, "size", None) or 0
+        is_small_document = file_size_bytes > 0 and file_size_bytes < SMALL_DOCUMENT_PAGES * 50_000
+
+        # Skip split for small documents (saves tokens)
+        if not split_config.categories or is_small_document:
             async with ctx.store.edit_state() as state:
                 state.file_id = file_id
                 state.filename = filename
@@ -217,6 +224,9 @@ class ProcessFileWorkflow(Workflow):
 
         if not segments:
             segments = [Segment(category="document", pages=[1], confidence="high")]
+
+        # Merge adjacent segments with same category (saves extraction tokens)
+        segments = self._merge_adjacent_segments(segments)
 
         # Warn about large documents
         if len(segments) > MAX_SEGMENTS_WARNING:
@@ -379,6 +389,29 @@ class ProcessFileWorkflow(Workflow):
         )
 
         return StopEvent(result=merged)
+
+    def _merge_adjacent_segments(self, segments: list[Segment]) -> list[Segment]:
+        """Merge adjacent segments with same category to reduce extraction calls."""
+        if len(segments) <= 1:
+            return segments
+
+        merged: list[Segment] = []
+        current = segments[0]
+
+        for next_seg in segments[1:]:
+            if current.category == next_seg.category:
+                # Merge pages
+                current = Segment(
+                    category=current.category,
+                    pages=sorted(set(current.pages + next_seg.pages)),
+                    confidence=current.confidence,
+                )
+            else:
+                merged.append(current)
+                current = next_seg
+
+        merged.append(current)
+        return merged
 
     def _merge_by_title(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Merge consecutive segments with the same document title."""
